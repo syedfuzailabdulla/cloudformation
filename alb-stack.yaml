@@ -1,0 +1,192 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  ALB Stack — Application Load Balancer in public subnets, Target Group with
+  health checks, HTTP listener (port 80), and optional HTTPS listener (port 443).
+  Consumes Network Stack exports. Exports TargetGroupArn for the Compute Stack.
+
+# =============================================================================
+# PARAMETERS
+# =============================================================================
+Parameters:
+
+  EnvironmentName:
+    Type: String
+    Description: "Must match the EnvironmentName used in the Network Stack"
+
+  HealthCheckPath:
+    Type: String
+    Default: "/"
+    Description: "Path the ALB uses to health-check Nginx instances"
+
+  HealthCheckIntervalSeconds:
+    Type: Number
+    Default: 30
+    Description: "How often (seconds) the ALB sends a health check"
+
+  HealthyThresholdCount:
+    Type: Number
+    Default: 2
+    Description: "Consecutive successes before instance is marked healthy"
+
+  UnhealthyThresholdCount:
+    Type: Number
+    Default: 3
+    Description: "Consecutive failures before instance is marked unhealthy"
+
+  CertificateArn:
+    Type: String
+    Default: ""
+    Description: >
+      ACM certificate ARN for HTTPS listener (port 443).
+      Leave empty to skip HTTPS — HTTP-only will be configured.
+
+# =============================================================================
+# CONDITIONS
+# =============================================================================
+Conditions:
+
+  HasCertificate:
+    !Not [!Equals [!Ref CertificateArn, ""]]
+
+# =============================================================================
+# RESOURCES
+# =============================================================================
+Resources:
+
+  # ---------------------------------------------------------------------------
+  # APPLICATION LOAD BALANCER
+  # ---------------------------------------------------------------------------
+  ApplicationLoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: !Sub "${EnvironmentName}-alb"
+      Type: application
+      Scheme: internet-facing
+      IpAddressType: ipv4
+      # ALB lives in public subnets; EC2 instances live in private subnets
+      Subnets:
+        - Fn::ImportValue: !Sub "${EnvironmentName}-PublicSubnet1Id"
+        - Fn::ImportValue: !Sub "${EnvironmentName}-PublicSubnet2Id"
+      SecurityGroups:
+        - Fn::ImportValue: !Sub "${EnvironmentName}-ALBSecurityGroupId"
+      LoadBalancerAttributes:
+        - Key: idle_timeout.timeout_seconds
+          Value: "60"
+        - Key: routing.http2.enabled
+          Value: "true"
+        - Key: access_logs.s3.enabled
+          Value: "false"
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-alb"
+        - Key: Environment
+          Value: !Ref EnvironmentName
+
+  # ---------------------------------------------------------------------------
+  # TARGET GROUP
+  # ---------------------------------------------------------------------------
+  NginxTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub "${EnvironmentName}-nginx-tg"
+      VpcId:
+        Fn::ImportValue: !Sub "${EnvironmentName}-VpcId"
+      Protocol: HTTP
+      Port: 80
+      TargetType: instance
+      # Health check configuration
+      HealthCheckEnabled: true
+      HealthCheckProtocol: HTTP
+      HealthCheckPort: traffic-port
+      HealthCheckPath: !Ref HealthCheckPath
+      HealthCheckIntervalSeconds: !Ref HealthCheckIntervalSeconds
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: !Ref HealthyThresholdCount
+      UnhealthyThresholdCount: !Ref UnhealthyThresholdCount
+      Matcher:
+        HttpCode: "200"
+      # Sticky sessions disabled by default — stateless Nginx app
+      TargetGroupAttributes:
+        - Key: deregistration_delay.timeout_seconds
+          Value: "30"
+        - Key: stickiness.enabled
+          Value: "false"
+        - Key: load_balancing.algorithm.type
+          Value: least_outstanding_requests
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-nginx-tg"
+        - Key: Environment
+          Value: !Ref EnvironmentName
+
+  # ---------------------------------------------------------------------------
+  # HTTP LISTENER (port 80)
+  # When HTTPS is enabled: redirects HTTP → HTTPS
+  # When HTTPS is disabled: forwards directly to target group
+  # ---------------------------------------------------------------------------
+  HTTPListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref ApplicationLoadBalancer
+      Protocol: HTTP
+      Port: 80
+      DefaultActions:
+        - !If
+          - HasCertificate
+          - Type: redirect
+            RedirectConfig:
+              Protocol: HTTPS
+              Port: "443"
+              StatusCode: HTTP_301
+          - Type: forward
+            TargetGroupArn: !Ref NginxTargetGroup
+
+  # ---------------------------------------------------------------------------
+  # HTTPS LISTENER (port 443) — only created when CertificateArn is provided
+  # ---------------------------------------------------------------------------
+  HTTPSListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Condition: HasCertificate
+    Properties:
+      LoadBalancerArn: !Ref ApplicationLoadBalancer
+      Protocol: HTTPS
+      Port: 443
+      SslPolicy: ELBSecurityPolicy-TLS13-1-2-2021-06
+      Certificates:
+        - CertificateArn: !Ref CertificateArn
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref NginxTargetGroup
+
+# =============================================================================
+# OUTPUTS
+# =============================================================================
+Outputs:
+
+  ALBArn:
+    Value: !Ref ApplicationLoadBalancer
+    Export:
+      Name: !Sub "${EnvironmentName}-ALBArn"
+
+  ALBDnsName:
+    Description: "DNS name of the Application Load Balancer — use this as your app URL"
+    Value: !GetAtt ApplicationLoadBalancer.DNSName
+    Export:
+      Name: !Sub "${EnvironmentName}-ALBDnsName"
+
+  ALBHostedZoneId:
+    Description: "Hosted Zone ID of the ALB — needed for Route 53 alias records"
+    Value: !GetAtt ApplicationLoadBalancer.CanonicalHostedZoneID
+    Export:
+      Name: !Sub "${EnvironmentName}-ALBHostedZoneId"
+
+  # This export is consumed by the Compute Stack (ASG TargetGroupARNs)
+  ALBTargetGroupArn:
+    Value: !Ref NginxTargetGroup
+    Export:
+      Name: !Sub "${EnvironmentName}-ALBTargetGroupArn"
+
+  HTTPListenerArn:
+    Value: !Ref HTTPListener
+    Export:
+      Name: !Sub "${EnvironmentName}-HTTPListenerArn"

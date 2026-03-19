@@ -1,0 +1,262 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Compute Stack — IAM Role with SSM access, EC2 Launch Template running Nginx,
+  and Auto Scaling Group across two private subnets. Consumes Network Stack exports.
+
+# =============================================================================
+# PARAMETERS
+# =============================================================================
+Parameters:
+
+  EnvironmentName:
+    Type: String
+    Description: "Must match the EnvironmentName used in the Network Stack"
+
+  InstanceType:
+    Type: String
+    Default: t3.micro
+    AllowedValues:
+      - t3.micro
+      - t3.small
+      - t3.medium
+    Description: "EC2 instance type for the ASG"
+
+  AmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/amzn2-ami-hvm-x86_64-gp2
+    Description: "Amazon Linux 2 latest AMI — resolved automatically via SSM Parameter Store"
+
+  MinSize:
+    Type: Number
+    Default: 1
+    Description: "Minimum number of instances in the ASG"
+
+  MaxSize:
+    Type: Number
+    Default: 4
+    Description: "Maximum number of instances in the ASG"
+
+  DesiredCapacity:
+    Type: Number
+    Default: 2
+    Description: "Desired number of instances in the ASG"
+
+# =============================================================================
+# RESOURCES
+# =============================================================================
+Resources:
+
+  # ---------------------------------------------------------------------------
+  # IAM ROLE — SSM Agent + CloudWatch + S3 read (for static assets)
+  # ---------------------------------------------------------------------------
+  EC2InstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${EnvironmentName}-ec2-instance-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        # SSM Agent — enables Session Manager (no SSH/bastion needed)
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+        # CloudWatch Agent — optional but recommended for metrics/logs
+        - arn:aws:iam::aws:policy/CloudWatchAgentServerPolicy
+      Policies:
+        - PolicyName: !Sub "${EnvironmentName}-s3-read-policy"
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:ListBucket
+                Resource:
+                  - !Sub "arn:aws:s3:::${EnvironmentName}-static-website"
+                  - !Sub "arn:aws:s3:::${EnvironmentName}-static-website/*"
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-ec2-role"
+
+  EC2InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      InstanceProfileName: !Sub "${EnvironmentName}-ec2-instance-profile"
+      Roles:
+        - !Ref EC2InstanceRole
+
+  # ---------------------------------------------------------------------------
+  # LAUNCH TEMPLATE
+  # ---------------------------------------------------------------------------
+  NginxLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: !Sub "${EnvironmentName}-nginx-lt"
+      LaunchTemplateData:
+        ImageId: !Ref AmiId
+        InstanceType: !Ref InstanceType
+        IamInstanceProfile:
+          Arn: !GetAtt EC2InstanceProfile.Arn
+        SecurityGroupIds:
+          - Fn::ImportValue: !Sub "${EnvironmentName}-EC2SecurityGroupId"
+        # No KeyName — access via SSM Session Manager instead
+        MetadataOptions:
+          # IMDSv2 enforced for security best practice
+          HttpTokens: required
+          HttpPutResponseHopLimit: 1
+          HttpEndpoint: enabled
+        UserData:
+          Fn::Base64: !Sub |
+            #!/bin/bash
+            set -euo pipefail
+
+            # Install and start Nginx
+            amazon-linux-extras enable nginx1
+            yum install -y nginx
+
+            systemctl enable nginx
+            systemctl start nginx
+
+            # Install SSM Agent (already present on AL2 but ensure it's running)
+            systemctl enable amazon-ssm-agent
+            systemctl start amazon-ssm-agent
+
+            # Custom Nginx landing page
+            cat > /usr/share/nginx/html/index.html <<'HTMLEOF'
+            <!DOCTYPE html>
+            <html lang="en">
+            <head>
+              <meta charset="UTF-8"/>
+              <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+              <title>Nginx | ${EnvironmentName}</title>
+              <style>
+                * { margin:0; padding:0; box-sizing:border-box; }
+                body {
+                  font-family: 'Segoe UI', system-ui, sans-serif;
+                  background: #0f172a; color: #e2e8f0;
+                  min-height: 100vh; display: flex;
+                  align-items: center; justify-content: center;
+                }
+                .card {
+                  background: #1e293b; border: 1px solid #334155;
+                  border-radius: 16px; padding: 48px 56px;
+                  text-align: center; max-width: 520px;
+                }
+                .badge {
+                  display: inline-block; background: #0f4c81;
+                  color: #7dd3fc; font-size: 12px; font-weight: 700;
+                  letter-spacing: 2px; text-transform: uppercase;
+                  padding: 4px 14px; border-radius: 999px; margin-bottom: 24px;
+                }
+                h1 { font-size: 2rem; font-weight: 800; margin-bottom: 12px; }
+                .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 24px; text-align: left; }
+                .item { background: #0f172a; border-radius: 10px; padding: 14px 16px; }
+                .label { font-size: 11px; color: #64748b; text-transform: uppercase; letter-spacing: 1px; }
+                .value { font-size: 14px; font-weight: 600; color: #38bdf8; margin-top: 4px; }
+              </style>
+            </head>
+            <body>
+              <div class="card">
+                <div class="badge">&#x2705; Healthy</div>
+                <h1>Nginx is Running</h1>
+                <div class="grid">
+                  <div class="item"><div class="label">Environment</div><div class="value">${EnvironmentName}</div></div>
+                  <div class="item"><div class="label">Server</div><div class="value">Nginx</div></div>
+                  <div class="item"><div class="label">Region</div><div class="value">${AWS::Region}</div></div>
+                  <div class="item"><div class="label">Managed by</div><div class="value">Auto Scaling</div></div>
+                </div>
+              </div>
+            </body>
+            </html>
+            HTMLEOF
+
+            # Signal CloudFormation
+            /opt/aws/bin/cfn-signal \
+              --exit-code $? \
+              --stack  ${AWS::StackName} \
+              --resource AutoScalingGroup \
+              --region ${AWS::Region}
+        TagSpecifications:
+          - ResourceType: instance
+            Tags:
+              - Key: Name
+                Value: !Sub "${EnvironmentName}-nginx-instance"
+              - Key: Environment
+                Value: !Ref EnvironmentName
+
+  # ---------------------------------------------------------------------------
+  # AUTO SCALING GROUP
+  # ---------------------------------------------------------------------------
+  AutoScalingGroup:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    Properties:
+      AutoScalingGroupName: !Sub "${EnvironmentName}-nginx-asg"
+      LaunchTemplate:
+        LaunchTemplateId: !Ref NginxLaunchTemplate
+        Version: !GetAtt NginxLaunchTemplate.LatestVersionNumber
+      MinSize: !Ref MinSize
+      MaxSize: !Ref MaxSize
+      DesiredCapacity: !Ref DesiredCapacity
+      # Instances run in private subnets — ALB in public subnets routes to them
+      VPCZoneIdentifier:
+        - Fn::ImportValue: !Sub "${EnvironmentName}-PrivateSubnet1Id"
+        - Fn::ImportValue: !Sub "${EnvironmentName}-PrivateSubnet2Id"
+      TargetGroupARNs:
+        - Fn::ImportValue: !Sub "${EnvironmentName}-ALBTargetGroupArn"
+      HealthCheckType: ELB
+      HealthCheckGracePeriod: 120
+      DefaultInstanceWarmup: 60
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-nginx-asg"
+          PropagateAtLaunch: true
+        - Key: Environment
+          Value: !Ref EnvironmentName
+          PropagateAtLaunch: true
+    CreationPolicy:
+      ResourceSignal:
+        Count: !Ref DesiredCapacity
+        Timeout: PT15M
+    UpdatePolicy:
+      AutoScalingRollingUpdate:
+        MinInstancesInService: 1
+        MaxBatchSize: 1
+        PauseTime: PT5M
+        WaitOnResourceSignals: true
+
+  # ---------------------------------------------------------------------------
+  # SCALING POLICIES — CPU-based target tracking
+  # ---------------------------------------------------------------------------
+  CPUScalingPolicy:
+    Type: AWS::AutoScaling::ScalingPolicy
+    Properties:
+      AutoScalingGroupName: !Ref AutoScalingGroup
+      PolicyType: TargetTrackingScaling
+      TargetTrackingConfiguration:
+        PredefinedMetricSpecification:
+          PredefinedMetricType: ASGAverageCPUUtilization
+        TargetValue: 60.0
+        DisableScaleIn: false
+
+# =============================================================================
+# OUTPUTS
+# =============================================================================
+Outputs:
+
+  AutoScalingGroupName:
+    Value: !Ref AutoScalingGroup
+    Export:
+      Name: !Sub "${EnvironmentName}-ASGName"
+
+  LaunchTemplateId:
+    Value: !Ref NginxLaunchTemplate
+    Export:
+      Name: !Sub "${EnvironmentName}-LaunchTemplateId"
+
+  EC2InstanceRoleArn:
+    Value: !GetAtt EC2InstanceRole.Arn
+    Export:
+      Name: !Sub "${EnvironmentName}-EC2RoleArn"

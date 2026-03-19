@@ -1,0 +1,282 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Parent Stack — Orchestrates the full application infrastructure by deploying
+  four nested child stacks in dependency order:
+    1. Network  (VPC, subnets, NAT GW, Security Groups)
+    2. ALB      (Application Load Balancer, Target Group, Listeners)
+    3. Compute  (IAM Role, Launch Template, Auto Scaling Group)
+    4. Data     (S3 static website bucket + policy)
+
+  IMPORTANT: Upload all child template files to an S3 bucket before deploying
+  this parent stack. Update the TemplateURL values to match your bucket.
+
+# =============================================================================
+# METADATA
+# =============================================================================
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label:
+          default: "Global"
+        Parameters:
+          - EnvironmentName
+          - TemplatesBucketName
+      - Label:
+          default: "Network"
+        Parameters:
+          - VpcCIDR
+          - PublicSubnet1CIDR
+          - PublicSubnet2CIDR
+          - PrivateSubnet1CIDR
+          - PrivateSubnet2CIDR
+      - Label:
+          default: "Compute (Auto Scaling)"
+        Parameters:
+          - InstanceType
+          - MinSize
+          - MaxSize
+          - DesiredCapacity
+      - Label:
+          default: "ALB"
+        Parameters:
+          - HealthCheckPath
+          - CertificateArn
+      - Label:
+          default: "Data (S3)"
+        Parameters:
+          - IndexDocument
+          - ErrorDocument
+          - EnableVersioning
+    ParameterLabels:
+      EnvironmentName:
+        default: "Environment name (e.g. prod, staging, dev)"
+      TemplatesBucketName:
+        default: "S3 bucket name where child templates are uploaded"
+      CertificateArn:
+        default: "ACM Certificate ARN for HTTPS (leave empty for HTTP only)"
+
+# =============================================================================
+# PARAMETERS
+# =============================================================================
+Parameters:
+
+  # ---- Global ---------------------------------------------------------------
+  EnvironmentName:
+    Type: String
+    Default: "prod"
+    AllowedPattern: "[a-z0-9-]+"
+    Description: "Lowercase alphanumeric prefix for all resource names and exports"
+    ConstraintDescription: "Lowercase letters, numbers, and hyphens only"
+
+  TemplatesBucketName:
+    Type: String
+    Description: >
+      Name of the S3 bucket where child templates are stored.
+      Example: my-cfn-templates-bucket
+      Templates must be uploaded before deploying this parent stack.
+
+  # ---- Network --------------------------------------------------------------
+  VpcCIDR:
+    Type: String
+    Default: "10.0.0.0/16"
+
+  PublicSubnet1CIDR:
+    Type: String
+    Default: "10.0.1.0/24"
+
+  PublicSubnet2CIDR:
+    Type: String
+    Default: "10.0.2.0/24"
+
+  PrivateSubnet1CIDR:
+    Type: String
+    Default: "10.0.10.0/24"
+
+  PrivateSubnet2CIDR:
+    Type: String
+    Default: "10.0.11.0/24"
+
+  # ---- Compute --------------------------------------------------------------
+  InstanceType:
+    Type: String
+    Default: t3.micro
+    AllowedValues:
+      - t3.micro
+      - t3.small
+      - t3.medium
+
+  MinSize:
+    Type: Number
+    Default: 1
+
+  MaxSize:
+    Type: Number
+    Default: 4
+
+  DesiredCapacity:
+    Type: Number
+    Default: 2
+
+  # ---- ALB ------------------------------------------------------------------
+  HealthCheckPath:
+    Type: String
+    Default: "/"
+
+  CertificateArn:
+    Type: String
+    Default: ""
+    Description: "ACM Certificate ARN for HTTPS. Leave empty for HTTP-only."
+
+  # ---- Data -----------------------------------------------------------------
+  IndexDocument:
+    Type: String
+    Default: "index.html"
+
+  ErrorDocument:
+    Type: String
+    Default: "error.html"
+
+  EnableVersioning:
+    Type: String
+    Default: "Enabled"
+    AllowedValues:
+      - Enabled
+      - Suspended
+
+# =============================================================================
+# RESOURCES — Nested Stacks
+#
+# Deployment order (enforced by DependsOn):
+#   NetworkStack → ALBStack → ComputeStack → DataStack
+#
+# Why this order?
+#   - ALB needs VPC + subnets + SGs from Network
+#   - Compute ASG needs TargetGroupArn from ALB + SGs from Network
+#   - Data bucket policy needs EC2RoleArn from Compute
+# =============================================================================
+Resources:
+
+  # ---------------------------------------------------------------------------
+  # 1. NETWORK STACK
+  # ---------------------------------------------------------------------------
+  NetworkStack:
+    Type: AWS::CloudFormation::Stack
+    Properties:
+      TemplateURL: !Sub "https://${TemplatesBucketName}.s3.${AWS::URLSuffix}/templates/network-stack.yaml"
+      TimeoutInMinutes: 20
+      Parameters:
+        EnvironmentName: !Ref EnvironmentName
+        VpcCIDR: !Ref VpcCIDR
+        PublicSubnet1CIDR: !Ref PublicSubnet1CIDR
+        PublicSubnet2CIDR: !Ref PublicSubnet2CIDR
+        PrivateSubnet1CIDR: !Ref PrivateSubnet1CIDR
+        PrivateSubnet2CIDR: !Ref PrivateSubnet2CIDR
+      Tags:
+        - Key: StackType
+          Value: Network
+        - Key: Environment
+          Value: !Ref EnvironmentName
+
+  # ---------------------------------------------------------------------------
+  # 2. ALB STACK
+  # Depends on Network (needs VPC, subnets, ALB SG).
+  # Must deploy BEFORE Compute so the TargetGroupArn export exists
+  # when the ASG tries to import it.
+  # ---------------------------------------------------------------------------
+  ALBStack:
+    Type: AWS::CloudFormation::Stack
+    DependsOn: NetworkStack
+    Properties:
+      TemplateURL: !Sub "https://${TemplatesBucketName}.s3.${AWS::URLSuffix}/templates/alb-stack.yaml"
+      TimeoutInMinutes: 15
+      Parameters:
+        EnvironmentName: !Ref EnvironmentName
+        HealthCheckPath: !Ref HealthCheckPath
+        CertificateArn: !Ref CertificateArn
+      Tags:
+        - Key: StackType
+          Value: ALB
+        - Key: Environment
+          Value: !Ref EnvironmentName
+
+  # ---------------------------------------------------------------------------
+  # 3. COMPUTE STACK
+  # Depends on ALBStack (needs TargetGroupArn) and NetworkStack (needs EC2 SG).
+  # ---------------------------------------------------------------------------
+  ComputeStack:
+    Type: AWS::CloudFormation::Stack
+    DependsOn:
+      - ALBStack
+      - NetworkStack
+    Properties:
+      TemplateURL: !Sub "https://${TemplatesBucketName}.s3.${AWS::URLSuffix}/templates/compute-stack.yaml"
+      TimeoutInMinutes: 25
+      Parameters:
+        EnvironmentName: !Ref EnvironmentName
+        InstanceType: !Ref InstanceType
+        MinSize: !Ref MinSize
+        MaxSize: !Ref MaxSize
+        DesiredCapacity: !Ref DesiredCapacity
+      Tags:
+        - Key: StackType
+          Value: Compute
+        - Key: Environment
+          Value: !Ref EnvironmentName
+
+  # ---------------------------------------------------------------------------
+  # 4. DATA STACK
+  # Depends on ComputeStack (needs EC2RoleArn for bucket policy).
+  # ---------------------------------------------------------------------------
+  DataStack:
+    Type: AWS::CloudFormation::Stack
+    DependsOn: ComputeStack
+    Properties:
+      TemplateURL: !Sub "https://${TemplatesBucketName}.s3.${AWS::URLSuffix}/templates/data-stack.yaml"
+      TimeoutInMinutes: 10
+      Parameters:
+        EnvironmentName: !Ref EnvironmentName
+        IndexDocument: !Ref IndexDocument
+        ErrorDocument: !Ref ErrorDocument
+        EnableVersioning: !Ref EnableVersioning
+      Tags:
+        - Key: StackType
+          Value: Data
+        - Key: Environment
+          Value: !Ref EnvironmentName
+
+# =============================================================================
+# OUTPUTS — Surfaced from nested stacks for convenience
+# =============================================================================
+Outputs:
+
+  # ---- Network --------------------------------------------------------------
+  VpcId:
+    Description: "VPC ID"
+    Value: !GetAtt NetworkStack.Outputs.VpcId
+
+  # ---- ALB ------------------------------------------------------------------
+  ALBDnsName:
+    Description: "Application Load Balancer DNS — point your domain here"
+    Value: !GetAtt ALBStack.Outputs.ALBDnsName
+
+  ALBHostedZoneId:
+    Description: "ALB Hosted Zone ID for Route 53 alias records"
+    Value: !GetAtt ALBStack.Outputs.ALBHostedZoneId
+
+  AppURL:
+    Description: "HTTP URL to reach the Nginx application via the ALB"
+    Value: !Sub "http://${ALBStack.Outputs.ALBDnsName}"
+
+  # ---- Compute --------------------------------------------------------------
+  AutoScalingGroupName:
+    Description: "Name of the Auto Scaling Group"
+    Value: !GetAtt ComputeStack.Outputs.AutoScalingGroupName
+
+  # ---- Data -----------------------------------------------------------------
+  StaticWebsiteURL:
+    Description: "S3 static website endpoint"
+    Value: !GetAtt DataStack.Outputs.WebsiteURL
+
+  StaticWebsiteBucketName:
+    Description: "S3 bucket name for static assets"
+    Value: !GetAtt DataStack.Outputs.BucketName

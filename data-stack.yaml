@@ -1,0 +1,153 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Data Stack — S3 bucket configured for static website hosting with a public
+  read bucket policy. Exports the bucket name, website URL, and bucket ARN
+  for use by the Compute Stack IAM role.
+
+# =============================================================================
+# PARAMETERS
+# =============================================================================
+Parameters:
+
+  EnvironmentName:
+    Type: String
+    Description: "Must match the EnvironmentName used in the other stacks"
+
+  IndexDocument:
+    Type: String
+    Default: "index.html"
+    Description: "Default root document for the static website"
+
+  ErrorDocument:
+    Type: String
+    Default: "error.html"
+    Description: "Document served on 4xx errors"
+
+  EnableVersioning:
+    Type: String
+    Default: "Enabled"
+    AllowedValues:
+      - Enabled
+      - Suspended
+    Description: "Enable S3 versioning for rollback capability"
+
+# =============================================================================
+# RESOURCES
+# =============================================================================
+Resources:
+
+  # ---------------------------------------------------------------------------
+  # S3 BUCKET — Static Website
+  # ---------------------------------------------------------------------------
+  StaticWebsiteBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub "${EnvironmentName}-static-website"
+      # Static website hosting
+      WebsiteConfiguration:
+        IndexDocument: !Ref IndexDocument
+        ErrorDocument: !Ref ErrorDocument
+      # Versioning — enables rollback of static assets
+      VersioningConfiguration:
+        Status: !Ref EnableVersioning
+      # Block all public access settings — overridden by bucket policy below
+      # for website hosting. ACLs remain blocked.
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        IgnorePublicAcls: true
+        BlockPublicPolicy: false      # must be false to attach the public read policy
+        RestrictPublicBuckets: false  # must be false for website hosting
+      # Server-side encryption at rest
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      # Lifecycle — expire old versions after 90 days to control cost
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireOldVersions
+            Status: Enabled
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 90
+          - Id: AbortIncompleteMultipartUploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+      # CORS — allows the Nginx app on EC2 to fetch static assets
+      CorsConfiguration:
+        CorsRules:
+          - AllowedHeaders:
+              - "*"
+            AllowedMethods:
+              - GET
+              - HEAD
+            AllowedOrigins:
+              - "*"
+            MaxAge: 3600
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-static-website"
+        - Key: Environment
+          Value: !Ref EnvironmentName
+
+  # ---------------------------------------------------------------------------
+  # BUCKET POLICY — Public read for website objects
+  # ---------------------------------------------------------------------------
+  StaticWebsiteBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref StaticWebsiteBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          # Allow public GetObject so browsers can load the static site
+          - Sid: PublicReadGetObject
+            Effect: Allow
+            Principal: "*"
+            Action: s3:GetObject
+            Resource: !Sub "${StaticWebsiteBucket.Arn}/*"
+          # Allow EC2 instances (via IAM role) full access for deployments
+          - Sid: EC2RoleAccess
+            Effect: Allow
+            Principal:
+              AWS:
+                Fn::ImportValue: !Sub "${EnvironmentName}-EC2RoleArn"
+            Action:
+              - s3:GetObject
+              - s3:PutObject
+              - s3:DeleteObject
+              - s3:ListBucket
+            Resource:
+              - !GetAtt StaticWebsiteBucket.Arn
+              - !Sub "${StaticWebsiteBucket.Arn}/*"
+
+# =============================================================================
+# OUTPUTS
+# =============================================================================
+Outputs:
+
+  BucketName:
+    Description: "S3 bucket name for the static website"
+    Value: !Ref StaticWebsiteBucket
+    Export:
+      Name: !Sub "${EnvironmentName}-StaticWebsiteBucketName"
+
+  BucketArn:
+    Description: "ARN of the static website S3 bucket"
+    Value: !GetAtt StaticWebsiteBucket.Arn
+    Export:
+      Name: !Sub "${EnvironmentName}-StaticWebsiteBucketArn"
+
+  WebsiteURL:
+    Description: "S3 static website endpoint URL"
+    Value: !GetAtt StaticWebsiteBucket.WebsiteURL
+    Export:
+      Name: !Sub "${EnvironmentName}-StaticWebsiteURL"
+
+  BucketDomainName:
+    Description: "S3 bucket domain name (for CloudFront origin if needed)"
+    Value: !GetAtt StaticWebsiteBucket.RegionalDomainName
+    Export:
+      Name: !Sub "${EnvironmentName}-StaticWebsiteDomainName"
